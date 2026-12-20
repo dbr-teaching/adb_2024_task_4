@@ -2,10 +2,11 @@ package adb_homework_4;
 
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Extends Java's runnable Interface with an additional rollback() method. And other stuff you need to manage transactions and avoid or release deadlocks.
- * 
+ *
  * For deadlock detection the Transaction should known what locks the hold, and what type they are.
  * @author b1074672
  *
@@ -24,13 +25,30 @@ public abstract class  Transaction implements Runnable{
 	 */
 	AtomicBoolean isRolledBack = new AtomicBoolean(false);
 
+	static final AtomicLong globalTimestamp = new AtomicLong(0);
+	long timestamp;
+	volatile boolean abortRequested = false;
+
+	public Transaction() {
+		this.timestamp = globalTimestamp.incrementAndGet();
+	}
+
+	public void requestAbort() {
+		this.abortRequested = true;
+	}
+
 	public boolean begin_of_transaction() {
 		//clear just in case there are locks remaining from last execution attemp
 		myReadLocks.clear();
 		myWriteLocks.clear();
+		if (!isRolledBack.get()) {
+			timestamp = globalTimestamp.incrementAndGet();
+		}
+		abortRequested = false;
+		isRolledBack.set(false);
 		return true;
 	}
-	
+
 	public ArrayList<Integer> myReadLocks() {
 		return this.myReadLocks;
 	}
@@ -38,9 +56,9 @@ public abstract class  Transaction implements Runnable{
 	public ArrayList<Integer> myWriteLocks() {
 		return this.myWriteLocks;
 	}
-	
+
 	public abstract boolean rollback();
-	
+
 	/**
 	 * If you do not change the LockingTable implementation, this method ensures that all the read locks you acquire are stored.
 	 * @param id
@@ -55,9 +73,9 @@ public abstract class  Transaction implements Runnable{
 	public void writeLockGranted(final int id){
 		myWriteLocks.add(id);
 	}
-	
+
 	public boolean isRolledBack() {
 		return this.isRolledBack.get();
 	}
-	
+
 }
