@@ -97,8 +97,15 @@ public class LockingTable {
 	static final int STANDARD    = 0;
 	static final int FAVOR_OLD   = 1; // abort younger holder
 	static final int FAVOR_YOUNG = 2; // abort older holder
+	static final int ATOMIC_LOCK = 3;
 	static int deadlockHandling  = STANDARD;
-	static final String[] DEADLOCK_HANDLING_NAMES = {"STANDARD", "FAVOR_OLD", "FAVOR_YOUNG"};
+	static final String[] DEADLOCK_HANDLING_NAMES = {"STANDARD", "FAVOR_OLD", "FAVOR_YOUNG", "ATOMIC_LOCK"};
+
+	static final int WAIT_FIXED = 0;
+	static final int WAIT_RANDOM = 1;
+	static final int WAIT_BACKOFF = 2;
+	static int waitStrategy = WAIT_RANDOM;
+	static final String[] WAIT_STRATEGY_NAMES = {"FIXED", "RANDOM", "BACKOFF"};
 
 	private final ConcurrentHashMap<Integer, Transaction> writeLockHolders = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<Integer, Transaction> readLockHolders  = new ConcurrentHashMap<>();
@@ -106,6 +113,9 @@ public class LockingTable {
 	public LockingTable(final int isolation_level){
 		System.out.println("Creating Table with isolation level "+LOCK_LEVEL_NAMES[isolation_level] +" with "+numTuples+" tuples");
 		System.out.println("Deadlock handling: "+DEADLOCK_HANDLING_NAMES[deadlockHandling]);
+		if (deadlockHandling == ATOMIC_LOCK) {
+			System.out.println("Wait strategy: "+WAIT_STRATEGY_NAMES[waitStrategy]);
+		}
 		this.isolationLevel = isolation_level;
 		this.tasksFinished 	= new AtomicInteger(0);
 		this.myWriter 		= new Writer[numTasks];
@@ -186,8 +196,16 @@ public class LockingTable {
 		//isolation_level = READ_COMMITED;
 		//isolation_level = READ_UN_COMMITED;
 		LockingTable.numTasks = 10;// On my machine 10 tasks is enough plenty of deadlocks for REPEATABLE_READ isolation level. XXX-set it before creating LockingTable
-		LockingTable.deadlockHandling = FAVOR_OLD; // FAVOR_OLD
+
+		//LockingTable.deadlockHandling = FAVOR_OLD; // FAVOR_OLD
 		//LockingTable.deadlockHandling = FAVOR_YOUNG; // FAVOR_YOUNG
+
+		LockingTable.deadlockHandling = ATOMIC_LOCK;
+
+		//LockingTable.waitStrategy = WAIT_RANDOM; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
+		//LockingTable.waitStrategy = WAIT_FIXED; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
+		LockingTable.waitStrategy = WAIT_BACKOFF; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
+
 		//Create DB
 		LockingTable b = new LockingTable(isolation_level);
 
@@ -332,6 +350,15 @@ public class LockingTable {
 	public void releaseWriteLock(final int tid) {
 		writeLockHolders.remove(tid);
 		this.rowLocks[tid].release(numTasks);
+	}
+
+	public boolean tryGetWriteLock(final int tid, Transaction t) {
+		if (rowLocks[tid].tryAcquire(numTasks)) {
+			writeLockHolders.put(tid, t);
+			t.writeLockGranted(tid);
+			return true;
+		}
+		return false;
 	}
 
 	//You can play with these functions, but be careful.

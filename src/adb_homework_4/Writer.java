@@ -85,7 +85,11 @@ public class Writer extends Transaction  {
 				comitted.set(true);
 				table.releaseTableLock();
 			}else if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
-				update_repeatable_read();
+				if (LockingTable.deadlockHandling == LockingTable.ATOMIC_LOCK) {
+					update_atomic_lock();
+				} else {
+					update_repeatable_read();
+				}
 			}else if(table.isolationLevel == LockingTable.READ_COMMITED) {
 				update_read_commited();
 			}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
@@ -103,6 +107,51 @@ public class Writer extends Transaction  {
 			break;
 		}
 		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet());
+	}
+
+	void update_atomic_lock() {
+		int attempt = 0;
+		while (true) {
+			boolean acquiredAll = true;
+			for (int tid : ids_to_update) {
+				if (!table.tryGetWriteLock(tid, this)) {
+					acquiredAll = false;
+					break;
+				}
+			}
+			if (acquiredAll) break;
+			for (int tid : myWriteLocks) {
+				table.releaseWriteLock(tid);
+			}
+			myWriteLocks.clear();
+			sleepBeforeRetry(attempt++);
+		}
+		for (int tid : ids_to_update) {
+			double new_value = table.rand.nextDouble() * table.maxValue;
+			beforeImages.add(table.update(tid, task, new_value));
+		}
+		comitted.set(true);
+		for (int tid : ids_to_update) {
+			table.releaseWriteLock(tid);
+		}
+		myWriteLocks.clear();
+		beforeImages.clear();
+	}
+
+	private void sleepBeforeRetry(int attempt) {
+		long ms;
+		if (LockingTable.waitStrategy == LockingTable.WAIT_FIXED) {
+			ms = 50;
+		} else if (LockingTable.waitStrategy == LockingTable.WAIT_BACKOFF) {
+			ms = Math.min(200, 10L << Math.min(attempt, 4));
+		} else {
+			ms = 10 + (long) (Math.random() * 90);
+		}
+		try {
+			Thread.sleep(ms);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
 	}
 
 	void update_repeatable_read() {
