@@ -51,6 +51,9 @@ public class Reader extends Transaction {
 		start = System.currentTimeMillis();
 		last_stop = start;
 		while(table.tasksFinished.get()!=LockingTable.numTasks) {// runs until last Writer task is done. Objective is to execute as many loops as possible.
+			begin_of_transaction();
+			un_commited.clear();
+			non_repeatable.clear();
 			if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
 				// (1) Exclusively lock the table
 				table.getTableLock();
@@ -66,6 +69,10 @@ public class Reader extends Transaction {
 			}else{
 				System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
 				return;
+			}
+			if (abortRequested) { // chosen as deadlock victim
+				rollback();
+				continue;
 			}
 			stop = System.currentTimeMillis();
 			
@@ -103,17 +110,23 @@ public class Reader extends Transaction {
 	}
 
 	void read_repeatable() {
-		//first full-table scan
+		//first full-table scan, S locks kept until the end (strict 2PL)
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
+			if (abortRequested) return;
 			check_query_1(tid);
 		}
 		
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
+			if (abortRequested) {
+				myReadLocks.subList(0, tid).clear(); // drop already released locks, rollback frees the rest
+				return;
+			}
 			check_query_2(tid);
 			table.releaseReadLock(tid);
 		}
+		myReadLocks.clear();
 	}
 
 	/**
@@ -199,6 +212,10 @@ public class Reader extends Transaction {
 		for(int tid_locked : myReadLocks) {
 			this.table.releaseReadLock(tid_locked);
 		}
+		myReadLocks.clear();
+		table.waitingGraph.removeTransaction(this);
+		abortCount.incrementAndGet();
+		isRolledBack.set(true);
 		return true;
 	}
 }

@@ -1,0 +1,17 @@
+# Compiled class files
+*.class
+
+# IntelliJ build output
+/output/
+/out/
+
+# IntelliJ local project files
+.idea/
+*.iml
+
+# Local libraries
+/lib/
+
+# OS
+.DS_Store
+Thumbs.db
