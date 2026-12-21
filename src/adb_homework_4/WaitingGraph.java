@@ -8,6 +8,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class WaitingGraph {
+	// waiter -> transactions it waits for
 	private final Map<Transaction, Set<Transaction>> edges = new ConcurrentHashMap<>();
 
 	public synchronized void addEdge(Transaction waiter, Transaction holder) {
@@ -26,6 +27,7 @@ public class WaitingGraph {
 		}
 	}
 
+	// DFS; returns an empty list if there is no cycle
 	public synchronized List<Transaction> findCycle() {
 		Set<Transaction> visited = ConcurrentHashMap.newKeySet();
 		LinkedHashSet<Transaction> stack = new LinkedHashSet<>();
@@ -46,7 +48,7 @@ public class WaitingGraph {
 			for (Transaction v : holders) {
 				if (!visited.contains(v)) {
 					if (dfs(v, visited, stack, cycle)) return true;
-				} else if (stack.contains(v)) {
+				} else if (stack.contains(v)) { // back edge: cycle is stack from v
 					boolean inCycle = false;
 					for (Transaction x : stack) {
 						if (x == v) inCycle = true;
@@ -60,12 +62,11 @@ public class WaitingGraph {
 		return false;
 	}
 
+	// youngest in the cycle dies; restarts keep their timestamp, so no starvation
 	public Transaction selectVictim(List<Transaction> cycle) {
 		Transaction victim = null;
 		for (Transaction t : cycle) {
-			if (victim == null
-					|| t.abortCount.get() < victim.abortCount.get()
-					|| (t.abortCount.get() == victim.abortCount.get() && t.timestamp > victim.timestamp)) {
+			if (victim == null || t.timestamp > victim.timestamp) {
 				victim = t;
 			}
 		}

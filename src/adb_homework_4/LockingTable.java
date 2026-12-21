@@ -106,13 +106,16 @@ public class LockingTable {
 	static final int WAIT_FIXED = 0;
 	static final int WAIT_RANDOM = 1;
 	static final int WAIT_BACKOFF = 2;
+	static final int WAIT_NO_SLEEP = 3;
 	static int waitStrategy = WAIT_RANDOM;
-	static final String[] WAIT_STRATEGY_NAMES = {"FIXED", "RANDOM", "BACKOFF"};
+	static final String[] WAIT_STRATEGY_NAMES = {"FIXED", "RANDOM", "BACKOFF", "NO_SLEEP"};
 
 	private final ConcurrentHashMap<Integer, Transaction> writeLockHolders = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<Integer, Transaction> readLockHolders  = new ConcurrentHashMap<>();
 	final WaitingGraph waitingGraph = new WaitingGraph();
-	static final long DETECT_INTERVAL_MS = 200;
+	static final long DETECT_INTERVAL_MS = 5;
+	/** Lock-wait timeout: how often a waiter wakes up to check its abort flag and the graph. */
+	static final long POLL_MS = 5;
 
 	public LockingTable(final int isolation_level){
 		System.out.println("Creating Table with isolation level "+LOCK_LEVEL_NAMES[isolation_level] +" with "+numTuples+" tuples");
@@ -206,9 +209,10 @@ public class LockingTable {
 		//LockingTable.deadlockHandling = ATOMIC_LOCK;
 		LockingTable.deadlockHandling = DEADLOCK_DETECTION;
 
-		//LockingTable.waitStrategy = WAIT_RANDOM; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
-		//LockingTable.waitStrategy = WAIT_FIXED; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
-		//LockingTable.waitStrategy = WAIT_BACKOFF; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
+		//LockingTable.waitStrategy = WAIT_RANDOM; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF, WAIT_NO_SLEEP
+		//LockingTable.waitStrategy = WAIT_FIXED; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF, WAIT_NO_SLEEP
+		//LockingTable.waitStrategy = WAIT_BACKOFF; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF, WAIT_NO_SLEEP
+		//LockingTable.waitStrategy = WAIT_NO_SLEEP; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF, WAIT_NO_SLEEP
 
 		//Create DB
 		LockingTable b = new LockingTable(isolation_level);
@@ -281,7 +285,7 @@ public class LockingTable {
 		try {
 			long waited = 0;
 			long detectWait = 0;
-			while(!this.rowLocks[tid].tryAcquire(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+			while(!this.rowLocks[tid].tryAcquire(POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
 				if (t.abortRequested) {
 					waitingGraph.removeWaiter(t);
 					return;
@@ -289,8 +293,8 @@ public class LockingTable {
 				Transaction holder = writeLockHolders.get(tid);
 				abortHolderIfNeeded(t, holder);
 				noteWait(t, holder, detectWait);
-				waited += 50;
-				detectWait += 50;
+				waited += POLL_MS;
+				detectWait += POLL_MS;
 				if (waited >= TIME_OUT * 1000) {
 					System.out.println(t.toString()+" Waiting for read lock of tuple "+tid+ " Deadlock?");
 					waited = 0;
@@ -318,7 +322,7 @@ public class LockingTable {
 		try {
 			long waited = 0;
 			long detectWait = 0;
-			while(!this.rowLocks[tid].tryAcquire(numTasks, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+			while(!this.rowLocks[tid].tryAcquire(numTasks, POLL_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) {
 				if (t.abortRequested) {
 					waitingGraph.removeWaiter(t);
 					return;
@@ -327,8 +331,8 @@ public class LockingTable {
 				if (holder == null) holder = readLockHolders.get(tid);
 				abortHolderIfNeeded(t, holder);
 				noteWait(t, holder, detectWait);
-				waited += 50;
-				detectWait += 50;
+				waited += POLL_MS;
+				detectWait += POLL_MS;
 				if (waited >= TIME_OUT * 1000) {
 					System.out.println(t.toString()+" Waiting for write lock of tuple "+tid+ " Deadlock?");
 					waited = 0;
@@ -350,7 +354,7 @@ public class LockingTable {
 	private void noteWait(Transaction waiter, Transaction holder, long detectWait) {
 		if (deadlockHandling != DEADLOCK_DETECTION) return;
 		waitingGraph.addEdge(waiter, holder);
-		if (detectWait + 50 < DETECT_INTERVAL_MS) return;
+		if (detectWait + POLL_MS < DETECT_INTERVAL_MS) return;
 		List<Transaction> cycle = waitingGraph.findCycle();
 		if (cycle.isEmpty()) return;
 		Transaction victim = waitingGraph.selectVictim(cycle);

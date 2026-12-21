@@ -70,7 +70,7 @@ public class Reader extends Transaction {
 				System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
 				return;
 			}
-			if (abortRequested) {
+			if (abortRequested) { // chosen as deadlock victim
 				rollback();
 				continue;
 			}
@@ -110,7 +110,7 @@ public class Reader extends Transaction {
 	}
 
 	void read_repeatable() {
-		//first full-table scan
+		//first full-table scan, S locks kept until the end (strict 2PL)
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			if (abortRequested) return;
@@ -120,7 +120,7 @@ public class Reader extends Transaction {
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			if (abortRequested) {
-				myReadLocks.subList(0, tid).clear();
+				myReadLocks.subList(0, tid).clear(); // drop already released locks, rollback frees the rest
 				return;
 			}
 			check_query_2(tid);

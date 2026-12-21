@@ -139,6 +139,9 @@ public class Writer extends Transaction  {
 	}
 
 	private void sleepBeforeRetry(int attempt) {
+		if (LockingTable.waitStrategy == LockingTable.WAIT_NO_SLEEP) {
+			return;
+		}
 		long ms;
 		if (LockingTable.waitStrategy == LockingTable.WAIT_FIXED) {
 			ms = 50;
