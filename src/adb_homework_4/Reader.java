@@ -1,6 +1,7 @@
 package adb_homework_4;
 
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Executes two (read only) full-table scans per transactions and checks whether it sees uncommitted changes.
@@ -40,6 +41,12 @@ public class Reader extends Transaction {
 	ArrayList<NonRepeatableReads> non_repeatable = new ArrayList<NonRepeatableReads>();
 	
 	final LockingTable table;
+	/** 
+	 * The reader locks the tuples in the order of their id and releases them in the same order. 
+	 * So its read locks always are the interval [firstLocked, endLocked) and we do not need a list with 5 million entries.
+	 */
+	private final AtomicInteger firstLocked = new AtomicInteger(0);
+	private final AtomicInteger endLocked = new AtomicInteger(0);
 	
 	public Reader(LockingTable t){
 		this.table = t;
@@ -50,7 +57,8 @@ public class Reader extends Transaction {
 	public void run() {
 		start = System.currentTimeMillis();
 		last_stop = start;
-		while(table.tasksFinished.get()!=LockingTable.numTasks) {// runs until last Writer task is done. Objective is to execute as many loops as possible.
+		newTransaction(table);
+		while(table.tasksFinished.get()!=LockingTable.numTasks && !table.stopped) {// runs until last Writer task is done. Objective is to execute as many loops as possible.
 			if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
 				// (1) Exclusively lock the table
 				table.getTableLock();
@@ -58,9 +66,9 @@ public class Reader extends Transaction {
 				read();
 				table.releaseTableLock();
 			}else if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
-				read_repeatable();
+				if(!execute()) continue;// aborted, try again
 			}else if(table.isolationLevel == LockingTable.READ_COMMITED) {
-				read_commited();
+				if(!execute()) continue;// aborted, try again
 			}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
 				read();// We do not need locks here.
 			}else{
@@ -69,20 +77,55 @@ public class Reader extends Transaction {
 			}
 			stop = System.currentTimeMillis();
 			
+			numExecutions++;
+			newTransaction(table);// the next execution is a new transaction
+			
 			// Print statistics
-			System.out.println("Reader finished query "+(numExecutions++)+" needed "+(stop-last_stop)+ " avg run time is "+(stop-start)/(long)numExecutions);
-			if(!un_commited.isEmpty()) {
-				if(table.isolationLevel <= LockingTable.READ_UN_COMMITED)
-					System.out.println("Found un_commited data "+this.un_commited.size()+ " [OK for this level]");
-				else
-					System.err.println("Found un_commited data "+this.un_commited.size());
+			if(LockingTable.verbose) {
+				printStatistics();
 			}
-			if(!non_repeatable.isEmpty()) {
-				if(table.isolationLevel < LockingTable.REPEATABLE_READ)
-					System.out.println("Found non_repeatable reads "+this.non_repeatable.size()+ " [OK for this level]");
-				else
-					System.err.println("Found non_repeatable reads "+this.non_repeatable.size());
+			last_stop = stop;
+		}
+	}
+	
+	/** One attempt to execute the read transaction. @return false if it was aborted */
+	private boolean execute() {
+		begin_of_transaction();
+		int uncommittedBefore = un_commited.size(), nonRepeatableBefore = non_repeatable.size();
+		try {
+			if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
+				read_repeatable();
+			}else{
+				read_commited();
 			}
+			return true;
+		} catch(TransactionAborted e) {
+			rollback();
+			//an aborted transaction has no result, so forget what it saw
+			un_commited.subList(uncommittedBefore, un_commited.size()).clear();
+			non_repeatable.subList(nonRepeatableBefore, non_repeatable.size()).clear();
+			if(!table.stopped) {
+				aborts++;
+				table.readerAborts.incrementAndGet();
+				LockingTable.sleepBeforeRestart();
+			}
+			return false;
+		}
+	}
+	
+	private void printStatistics() {
+		System.out.println("Reader finished query "+(numExecutions-1)+" needed "+(stop-last_stop)+ " avg run time is "+(stop-start)/(long)numExecutions);
+		if(!un_commited.isEmpty()) {
+			if(table.isolationLevel <= LockingTable.READ_UN_COMMITED)
+				System.out.println("Found un_commited data "+this.un_commited.size()+ " [OK for this level]");
+			else
+				System.err.println("Found un_commited data "+this.un_commited.size());
+		}
+		if(!non_repeatable.isEmpty()) {
+			if(table.isolationLevel < LockingTable.REPEATABLE_READ)
+				System.out.println("Found non_repeatable reads "+this.non_repeatable.size()+ " [OK for this level]");
+			else
+				System.err.println("Found non_repeatable reads "+this.non_repeatable.size());
 		}
 	}
 
@@ -91,15 +134,16 @@ public class Reader extends Transaction {
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_1(tid);
-			table.releaseReadLock(tid);
+			release(tid);
 		}
 		
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			table.getReadLock(tid, this);
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			release(tid);
 		}
+		if(!tryCommit()) throw TransactionAborted.INSTANCE;
 	}
 
 	void read_repeatable() {
@@ -109,10 +153,13 @@ public class Reader extends Transaction {
 			check_query_1(tid);
 		}
 		
+		//We have all locks and will not wait anymore. So we cannot be part of a deadlock and nobody needs to abort us.
+		if(!tryCommit()) throw TransactionAborted.INSTANCE;
+		
 		//second full-table scan
 		for(int tid=0;tid<table.numTuples;tid++) {
 			check_query_2(tid);
-			table.releaseReadLock(tid);
+			release(tid);
 		}
 	}
 
@@ -192,13 +239,39 @@ public class Reader extends Transaction {
 	}
 
 	@Override
+	public void readLockGranted(final int tid) {
+		if(firstLocked.get() > tid) {//a new scan starts
+			endLocked.set(tid);
+			firstLocked.set(tid);
+		}
+		endLocked.lazySet(tid+1);
+	}
+	
+	/** Update the interval first. After the release the tuple may already belong to a writer. */
+	private void release(final int tid) {
+		firstLocked.lazySet(tid+1);
+		table.releaseReadLock(tid);
+	}
+	
+	boolean holdsReadLock(final int tid) {
+		return firstLocked.get() <= tid && tid < endLocked.get();
+	}
+	
+	@Override
+	double workDoneMs() {
+		return (endLocked.get()-firstLocked.get()) / 10000.0d;//roughly 100 ns per tuple
+	}
+
+	@Override
 	public boolean rollback() {
 		if(!myWriteLocks.isEmpty()) {
 			System.err.println("rollback(): Readers should not holds write locks");
 		}
-		for(int tid_locked : myReadLocks) {
-			this.table.releaseReadLock(tid_locked);
+		final int end = endLocked.get();
+		for(int tid=firstLocked.get();tid<end;tid++) {
+			release(tid);
 		}
+		isRolledBack.set(true);
 		return true;
 	}
 }

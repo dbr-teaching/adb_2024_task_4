@@ -37,7 +37,13 @@ public class Writer extends Transaction  {
 	/** Indicates whether the results of this transaction should be visible already. Is only used for checking by the reader.*/
 	final public AtomicBoolean comitted = new AtomicBoolean(false); 
 	final LockingTable table;
+	/** beforeImages.get(i) belongs to ids_to_update[i]. */
 	final ArrayList<double[]> beforeImages= new ArrayList<double[]>();
+	/** The values written by the last attempt and the position in the commit order. Used by LockingTable.verify() only. */
+	final double[] writtenValues;
+	int commitNumber = -1;
+	/** Number of updates in the current attempt. Read by other threads to choose a victim. */
+	private volatile int updatesDone = 0;
 	
 	/**
 	 * 
@@ -48,6 +54,7 @@ public class Writer extends Transaction  {
 		this.task  = id;
 		this.table = t;
 		this.ids_to_update = new int[LockingTable.numQueriesPerTask];
+		this.writtenValues = new double[ids_to_update.length];
 		getTuplesForUpdate();
 	}
 	
@@ -77,44 +84,106 @@ public class Writer extends Transaction  {
 		if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
 			table.getTableLock();		// (1) Exclusively lock the table
 			update();					// (2) Do the work
+			commitNumber = table.commitOrder.getAndIncrement();
 			comitted.set(true);			// Needs to done before the locks are released
 			table.releaseTableLock();	// (3) Release the exclusive lock
 		}else if(table.isolationLevel == LockingTable.REPEATABLE_READ) {
-			update_repeatable_read();
+			if(!execute()) return;		// only if the experiment was cancelled
 		}else if(table.isolationLevel == LockingTable.READ_COMMITED) {
-			update_read_commited();
+			if(!execute()) return;		// both levels keep the write locks until commit
 		}else if(table.isolationLevel == LockingTable.READ_UN_COMMITED) {
 			update();
+			commitNumber = table.commitOrder.getAndIncrement();
 			comitted.set(true);
 		}else{
 			System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
 			return;
 		}
 		
-		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet());
+		int finisher;
+		synchronized(table) {//the last writer has to set the time before the main thread sees that all are done
+			table.writersDoneTime = System.nanoTime();
+			finisher = table.tasksFinished.incrementAndGet();
+		}
+		if(LockingTable.verbose) System.out.println("Done task "+task+". I am finisher number "+finisher);
 	}
 
-	void update_repeatable_read() {
-		for(int tid : ids_to_update) {
-			table.getWriteLock(tid, this);
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			table.update(tid,task,new_value);
+	/**
+	 * Repeats the transaction until it commits. 
+	 * @return false if the experiment was cancelled
+	 */
+	private boolean execute() {
+		newTransaction(table);// keep the timestamp when restarting
+		while(!table.stopped) {
+			begin_of_transaction();
+			beforeImages.clear();
+			updatesDone = 0;
+			try {
+				if(LockingTable.strategy == Strategy.ATOMIC_LOCKS) {
+					lockAll();
+				}
+				for(int i=0;i<ids_to_update.length;i++) {
+					if(LockingTable.strategy != Strategy.ATOMIC_LOCKS) {
+						table.getWriteLock(ids_to_update[i], this);// throws TransactionAborted
+					}
+					write(i);
+				}
+				if(!tryCommit()) throw TransactionAborted.INSTANCE;
+			} catch(TransactionAborted e) {
+				rollback();
+				if(!table.stopped) {
+					aborts++;
+					table.writerAborts.incrementAndGet();
+					LockingTable.sleepBeforeRestart();
+				}
+				continue;
+			}
+			commitNumber = table.commitOrder.getAndIncrement();
+			comitted.set(true);	// Needs to done before the locks are released
+			for(int tid : ids_to_update) {
+				table.releaseWriteLock(tid);
+			}
+			return true;
 		}
-		comitted.set(true);	// Needs to done before the locks are released
-		for(int tid : ids_to_update) {
-			table.releaseWriteLock(tid);
-		}
+		return false;
 	}
-
-	void update_read_commited() {
-		for(int tid : ids_to_update) {
-			table.getWriteLock(tid, this);
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			table.update(tid,task,new_value);
-		}
-		comitted.set(true);	// Needs to done before first lock is released
-		for(int tid : ids_to_update) {
-			table.releaseWriteLock(tid);
+	
+	private void write(final int i) {
+		double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
+		writtenValues[i] = new_value;
+		beforeImages.add(table.update(ids_to_update[i],task,new_value));
+		updatesDone = i+1;
+	}
+	
+	/**
+	 * Task 3: atomic growing phase. Either we get all locks without waiting, or we release all of them, wait and try again. 
+	 */
+	private void lockAll() {
+		int first = -1;// tuple which was missing in the last attempt (WAIT_FOR_LOCK only)
+		for(int attempt=1;;attempt++) {
+			if(table.stopped) throw TransactionAborted.INSTANCE;
+			if(first != -1) {
+				table.waitForWriteLock(first, this);// the only wait, and we hold no lock here
+			}
+			int missing = -1;
+			for(int tid : ids_to_update) {
+				if(tid != first && !table.tryWriteLock(tid, this)) {
+					missing = tid;
+					break;
+				}
+			}
+			if(missing == -1) return;// got all of them
+			
+			for(int tid : myWriteLocks) {
+				table.releaseWriteLock(tid);
+			}
+			myWriteLocks.clear();
+			table.lockRetries.incrementAndGet();
+			if(LockingTable.waitStrategy == WaitStrategy.WAIT_FOR_LOCK) {
+				first = missing;
+			}else{
+				LockingTable.sleep(LockingTable.waitStrategy.sleepMs(attempt));
+			}
 		}
 	}
 	
@@ -122,9 +191,8 @@ public class Writer extends Transaction  {
 	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED). 
 	 */
 	private void update() {
-		for(int tid : ids_to_update) {
-			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
-			table.update(tid,task,new_value);
+		for(int i=0;i<ids_to_update.length;i++) {
+			write(i);
 		}
 	}
 	
@@ -133,19 +201,22 @@ public class Writer extends Transaction  {
 	}
 
 	@Override
+	double workDoneMs() {
+		return updatesDone * (double) LockingTable.ADDITIONAL_WRITE_COST;
+	}
+
+	/** (1) Restore all before images, (2) then release the locks. In between, nobody else can see the tuples. */
+	@Override
 	public boolean rollback() {
-		for(int i=0;i<this.myWriteLocks.size();i++) {
-			//XXX assumes that index i belongs to the same tuple
-			int tid = this.myWriteLocks.get(i);
-			double[] beforeImage = this.beforeImages.get(i);
-			this.table.restoreOldTupleValues(beforeImage, tid);//order is important
+		for(int i=0;i<this.beforeImages.size();i++) {
+			this.table.restoreOldTupleValues(beforeImages.get(i), ids_to_update[i]);
+		}
+		for(int tid : myWriteLocks) {
 			this.table.releaseWriteLock(tid);
 		}
-		if(!this.myReadLocks.isEmpty()) {
-			for(int tid : myReadLocks) {
-				this.table.releaseReadLock(tid);
-			}
-		}
+		beforeImages.clear();
+		myWriteLocks.clear();
+		isRolledBack.set(true);
 		return true;
 	}
 }
