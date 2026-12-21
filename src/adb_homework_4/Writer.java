@@ -169,6 +169,7 @@ public class Writer extends Transaction  {
 		}
 		myWriteLocks.clear();
 		beforeImages.clear();
+		table.waitingGraph.removeTransaction(this);
 	}
 
 	void update_read_commited() {
@@ -207,6 +208,8 @@ public class Writer extends Transaction  {
 		}
 		beforeImages.clear();
 		myWriteLocks.clear();
+		table.waitingGraph.removeTransaction(this);
+		abortCount.incrementAndGet();
 		isRolledBack.set(true);
 		return true;
 	}

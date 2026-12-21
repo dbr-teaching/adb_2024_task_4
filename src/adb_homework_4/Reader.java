@@ -213,6 +213,8 @@ public class Reader extends Transaction {
 			this.table.releaseReadLock(tid_locked);
 		}
 		myReadLocks.clear();
+		table.waitingGraph.removeTransaction(this);
+		abortCount.incrementAndGet();
 		isRolledBack.set(true);
 		return true;
 	}

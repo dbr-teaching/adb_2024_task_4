@@ -1,5 +1,6 @@
 package adb_homework_4;
 
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -98,8 +99,9 @@ public class LockingTable {
 	static final int FAVOR_OLD   = 1; // abort younger holder
 	static final int FAVOR_YOUNG = 2; // abort older holder
 	static final int ATOMIC_LOCK = 3;
+	static final int DEADLOCK_DETECTION = 4;
 	static int deadlockHandling  = STANDARD;
-	static final String[] DEADLOCK_HANDLING_NAMES = {"STANDARD", "FAVOR_OLD", "FAVOR_YOUNG", "ATOMIC_LOCK"};
+	static final String[] DEADLOCK_HANDLING_NAMES = {"STANDARD", "FAVOR_OLD", "FAVOR_YOUNG", "ATOMIC_LOCK", "DEADLOCK_DETECTION"};
 
 	static final int WAIT_FIXED = 0;
 	static final int WAIT_RANDOM = 1;
@@ -109,6 +111,8 @@ public class LockingTable {
 
 	private final ConcurrentHashMap<Integer, Transaction> writeLockHolders = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<Integer, Transaction> readLockHolders  = new ConcurrentHashMap<>();
+	final WaitingGraph waitingGraph = new WaitingGraph();
+	static final long DETECT_INTERVAL_MS = 200;
 
 	public LockingTable(final int isolation_level){
 		System.out.println("Creating Table with isolation level "+LOCK_LEVEL_NAMES[isolation_level] +" with "+numTuples+" tuples");
@@ -199,12 +203,12 @@ public class LockingTable {
 
 		//LockingTable.deadlockHandling = FAVOR_OLD; // FAVOR_OLD
 		//LockingTable.deadlockHandling = FAVOR_YOUNG; // FAVOR_YOUNG
-
-		LockingTable.deadlockHandling = ATOMIC_LOCK;
+		//LockingTable.deadlockHandling = ATOMIC_LOCK;
+		LockingTable.deadlockHandling = DEADLOCK_DETECTION;
 
 		//LockingTable.waitStrategy = WAIT_RANDOM; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
 		//LockingTable.waitStrategy = WAIT_FIXED; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
-		LockingTable.waitStrategy = WAIT_BACKOFF; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
+		//LockingTable.waitStrategy = WAIT_BACKOFF; // WAIT_FIXED, WAIT_RANDOM, WAIT_BACKOFF
 
 		//Create DB
 		LockingTable b = new LockingTable(isolation_level);
@@ -276,15 +280,24 @@ public class LockingTable {
 	public void getReadLock(final int tid, Transaction t){
 		try {
 			long waited = 0;
+			long detectWait = 0;
 			while(!this.rowLocks[tid].tryAcquire(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-				if (t.abortRequested) return;
-				abortHolderIfNeeded(t, writeLockHolders.get(tid));
+				if (t.abortRequested) {
+					waitingGraph.removeWaiter(t);
+					return;
+				}
+				Transaction holder = writeLockHolders.get(tid);
+				abortHolderIfNeeded(t, holder);
+				noteWait(t, holder, detectWait);
 				waited += 50;
+				detectWait += 50;
 				if (waited >= TIME_OUT * 1000) {
 					System.out.println(t.toString()+" Waiting for read lock of tuple "+tid+ " Deadlock?");
 					waited = 0;
 				}
+				if (detectWait >= DETECT_INTERVAL_MS) detectWait = 0;
 			}
+			waitingGraph.removeWaiter(t);
 			if (t.abortRequested) {
 				this.rowLocks[tid].release();
 				return;
@@ -304,17 +317,25 @@ public class LockingTable {
 	public void getWriteLock(final int tid,  Transaction t){
 		try {
 			long waited = 0;
+			long detectWait = 0;
 			while(!this.rowLocks[tid].tryAcquire(numTasks, 50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-				if (t.abortRequested) return;
+				if (t.abortRequested) {
+					waitingGraph.removeWaiter(t);
+					return;
+				}
 				Transaction holder = writeLockHolders.get(tid);
 				if (holder == null) holder = readLockHolders.get(tid);
 				abortHolderIfNeeded(t, holder);
+				noteWait(t, holder, detectWait);
 				waited += 50;
+				detectWait += 50;
 				if (waited >= TIME_OUT * 1000) {
 					System.out.println(t.toString()+" Waiting for write lock of tuple "+tid+ " Deadlock?");
 					waited = 0;
 				}
+				if (detectWait >= DETECT_INTERVAL_MS) detectWait = 0;
 			}
+			waitingGraph.removeWaiter(t);
 			if (t.abortRequested) {
 				this.rowLocks[tid].release(numTasks);
 				return;
@@ -323,6 +344,18 @@ public class LockingTable {
 			t.writeLockGranted(tid);
 		} catch (InterruptedException e) {
 			e.printStackTrace();
+		}
+	}
+
+	private void noteWait(Transaction waiter, Transaction holder, long detectWait) {
+		if (deadlockHandling != DEADLOCK_DETECTION) return;
+		waitingGraph.addEdge(waiter, holder);
+		if (detectWait + 50 < DETECT_INTERVAL_MS) return;
+		List<Transaction> cycle = waitingGraph.findCycle();
+		if (cycle.isEmpty()) return;
+		Transaction victim = waitingGraph.selectVictim(cycle);
+		if (victim != null && !victim.abortRequested) {
+			victim.requestAbort();
 		}
 	}
 

@@ -2,6 +2,7 @@ package adb_homework_4;
 
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -27,6 +28,7 @@ public abstract class  Transaction implements Runnable{
 
 	static final AtomicLong globalTimestamp = new AtomicLong(0);
 	long timestamp;
+	final AtomicInteger abortCount = new AtomicInteger(0);
 	volatile boolean abortRequested = false;
 
 	public Transaction() {
